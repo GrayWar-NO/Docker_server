@@ -20,17 +20,78 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install SteamCMD
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends lib32gcc-s1 lib32stdc++6
+          mkdir -p "$RUNNER_TEMP/steamcmd"
+          curl -fsSL "https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP/steamcmd"
+
       - name: Query Steam build info
         id: steam
         env:
           APP_ID: ${{ env.APP_ID }}
         run: |
-          curl -s "https://api.steamcmd.net/v1/info/${APP_ID}" > appinfo.json
-      
-          BUILD_ID=$(jq -r \
-            ".data.\"${APP_ID}\".depots.branches.public.buildid" \
-            appinfo.json)
-      
+          "$RUNNER_TEMP/steamcmd/steamcmd.sh" \
+            +login anonymous \
+            +app_info_update 1 \
+            +app_info_print "$APP_ID" \
+            +quit > appinfo.txt 2>&1
+
+          BUILD_ID=$(python3 - "$APP_ID" appinfo.txt <<'PY'
+          import re
+          import sys
+
+          app_id, filename = sys.argv[1:]
+          with open(filename, encoding="utf-8") as appinfo_file:
+              lines = appinfo_file.readlines()
+
+          start = next(
+              (index for index, line in enumerate(lines) if line.strip() == f'"{app_id}"'),
+              None,
+          )
+          if start is None:
+              raise SystemExit(f"SteamCMD did not return app info for {app_id}")
+
+          tokens = re.findall(r'"((?:\\.|[^"\\])*)"|([{}])', "".join(lines[start:]))
+          root = {}
+          stack = [root]
+          pending_key = None
+          for value, brace in tokens:
+              if brace == "{":
+                  if pending_key is None:
+                      raise SystemExit("Invalid SteamCMD KeyValues output")
+                  node = {}
+                  stack[-1][pending_key] = node
+                  stack.append(node)
+                  pending_key = None
+              elif brace == "}":
+                  if pending_key is not None or len(stack) == 1:
+                      raise SystemExit("Invalid SteamCMD KeyValues output")
+                  stack.pop()
+              elif pending_key is None:
+                  pending_key = value
+              else:
+                  stack[-1][pending_key] = value
+                  pending_key = None
+
+          if len(stack) != 1 or pending_key is not None:
+              raise SystemExit("Invalid SteamCMD KeyValues output")
+
+          try:
+              print(root[app_id]["depots"]["branches"]["public"]["buildid"])
+          except KeyError:
+              raise SystemExit(f"Public branch build ID not found for app {app_id}")
+          PY
+          )
+
+          if [ -z "$BUILD_ID" ]; then
+            echo "SteamCMD returned an empty build ID" >&2
+            exit 1
+          fi
+
           echo "buildid=$BUILD_ID" >> "$GITHUB_OUTPUT"
           echo "Build ID: $BUILD_ID"
       - name: Check if image already exists
